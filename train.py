@@ -92,6 +92,18 @@ parser.add_argument("--mtp-predict", type=int, default=3,
                     help="MTP: number of future tokens predicted from each position (1 = plain next-token).")
 parser.add_argument("--mtp-anneal-frac", type=float, default=0.66,
                     help="Fraction of training over which the extra MTP heads decay to zero weight.")
+parser.add_argument("--seed", type=int, default=42)
+parser.add_argument("--wandb-mode", choices=("online", "offline", "disabled"), default="online")
+parser.add_argument("--selection", choices=("none", "rho_logdet", "influence"), default="none")
+parser.add_argument("--selection-candidates", type=int, default=2)
+parser.add_argument("--selection-anchor-every", type=int, default=16)
+parser.add_argument("--rho-reference-model", type=str, default=None)
+parser.add_argument("--rho-probe-stride", type=int, default=16)
+parser.add_argument("--rho-sketch-features", type=int, default=64)
+parser.add_argument("--rho-sketch-errors", type=int, default=32)
+parser.add_argument("--rho-logdet-eta", type=float, default=1.0)
+parser.add_argument("--rho-logdet-weight", type=float, default=1.0)
+parser.add_argument("--no-save-model", action="store_true")
 args = parser.parse_args()
 
 # =============================================================================
@@ -524,7 +536,8 @@ class GPT(nn.Module):
             x_flat, targets.reshape(-1), mtp_weights, self.lm_head.weight,
             MTP_X_S, MTP_W_S, MTP_GRAD_S, 1.0)
 
-    def forward(self, idx, targets=None, loss_reduction='mean', mtp_weights=None):
+    def forward(self, idx, targets=None, loss_reduction='mean', mtp_weights=None,
+                probe_stride=0):
         B, T = idx.size()
         cos_sin = self.cos[:, :T], self.sin[:, :T]
         x = norm(self.transformer.wte(idx))
@@ -544,6 +557,10 @@ class GPT(nn.Module):
                 skip_connections.append(x)
 
         x = norm(x)
+        if probe_stride:
+            hidden = x[:, ::probe_stride]
+            logits = self.lm_head(hidden)[..., :self.config.vocab_size].float()
+            return hidden, 15 * torch.tanh(logits / 15)
         if targets is not None:
             # MTP training path: single lm_head, shifted targets, fused fp8 softcapped CE.
             # Eval (mtp_weights=None / model.eval()) keeps the plain bf16 path below so
@@ -813,8 +830,13 @@ class DataLoader:
     def __next__(self):
         if self.pos >= self.num_steps:
             self.pos = 0  # single epoch is the intent; wrap rather than raise
-        batch = self.pool[self.step_indices[self.pos]].to(self.device, non_blocking=True).long()
+        self.last_indices = self.step_indices[self.pos].clone()
+        batch = self.pool[self.last_indices].to(self.device, non_blocking=True).long()
         self.pos += 1
+        return batch[:, :-1].contiguous(), batch[:, 1:].contiguous()
+
+    def batch_from_indices(self, indices):
+        batch = self.pool[indices].to(self.device, non_blocking=True).long()
         return batch[:, :-1].contiguous(), batch[:, 1:].contiguous()
 
 # =============================================================================
@@ -884,7 +906,7 @@ def precompile(model, x, y, mtp_weights):
 # Compute init
 ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
 master_process = ddp_rank == 0
-torch.manual_seed(42)
+torch.manual_seed(args.seed)
 
 # The optimizer synchronizes gradients with collectives (there is no DDP wrapper), so a
 # process group is required even for a single GPU. Fail here rather than after several
@@ -894,7 +916,7 @@ assert ddp and torch.cuda.is_available(), (
     "(--nproc_per_node=1 works too); plain `python train.py` has no process group")
 device = torch.device("cuda", ddp_local_rank)
 torch.cuda.set_device(device)
-torch.cuda.manual_seed(42)
+torch.cuda.manual_seed(args.seed)
 dist.init_process_group(backend="nccl", device_id=device)
 dist.barrier()
 
@@ -945,6 +967,7 @@ _wandb_kwargs = {"project": args.wandb_project, "name": run_name}
 if args.wandb_group:
     _wandb_kwargs["group"] = args.wandb_group
 _wandb_kwargs["dir"] = os.path.join(run_dir, "wandb")
+_wandb_kwargs["mode"] = args.wandb_mode
 wandb_run = DummyWandb() if not master_process else wandb.init(**_wandb_kwargs)
 if master_process:
     wandb_run.log_code(".")
@@ -1007,6 +1030,22 @@ print0(f"FLOPs per token: {flops_per_token:e}")
 orig_model = model
 model = torch.compile(model, dynamic=False)
 
+selection_enabled = args.selection != "none"
+influence_enabled = args.selection == "influence"
+reference_model = None
+if args.selection == "rho_logdet":
+    assert args.rho_reference_model and os.path.isfile(args.rho_reference_model)
+    with torch.device("meta"):
+        reference_model = GPT(config)
+    reference_model.to_empty(device=device)
+    reference_model.init_weights()
+    state = torch.load(args.rho_reference_model, map_location="cpu",
+                       weights_only=True, mmap=True)
+    reference_model.load_state_dict(state)
+    del state
+    reference_model.requires_grad_(False).eval()
+    reference_model = torch.compile(reference_model, dynamic=False)
+
 # Optimizer
 optimizer = model.setup_optimizer()
 
@@ -1025,15 +1064,25 @@ grad_accum_steps = TOTAL_BATCH_SIZE // tokens_per_fwdbwd
 # Dataloaders
 _train_path = args.input_bin if args.input_bin else os.path.join(DATA_DIR, "fineweb_train.pt")
 _val_path = args.input_val_bin if args.input_val_bin else os.path.join(DATA_DIR, "fineweb_val.pt")
+real_micro_steps = (args.train_tokens // MAX_SEQ_LEN) // (DEVICE_BATCH_SIZE * ddp_world_size)
+num_train_steps = real_micro_steps // grad_accum_steps
+assert num_train_steps > 0, "not enough training data for a single optimizer step"
+target_iterations = min(args.max_train_steps, num_train_steps) if args.max_train_steps > 0 else num_train_steps
+seqs_per_micro = DEVICE_BATCH_SIZE * ddp_world_size
+candidate_seqs = target_iterations * args.selection_candidates * seqs_per_micro
+loader_token_budget = candidate_seqs * MAX_SEQ_LEN if selection_enabled else args.train_tokens
 train_loader = DataLoader(_train_path, DEVICE_BATCH_SIZE, MAX_SEQ_LEN, device=device,
-                          token_budget=args.train_tokens)
+                          token_budget=loader_token_budget)
 build_val_loader = lambda: DataLoader(_val_path, DEVICE_BATCH_SIZE, MAX_SEQ_LEN, device=device)
 x, y = next(train_loader)
 
 # Training config
-num_train_steps = train_loader.num_steps // grad_accum_steps
-assert num_train_steps > 0, "not enough training data for a single optimizer step"
-target_iterations = min(args.max_train_steps, num_train_steps) if args.max_train_steps > 0 else num_train_steps
+if selection_enabled:
+    assert args.selection_candidates >= 2
+    assert grad_accum_steps == 1, "selection requires one optimizer micro-step"
+    anchor_seqs = train_loader.pool.size(0) - candidate_seqs
+    if influence_enabled:
+        assert anchor_seqs >= seqs_per_micro
 print0(f"Data pool: {train_loader.pool_tokens:,} tokens; training on {train_loader.total_tokens:,} (1 epoch)")
 print0(f"Batch size: {TOTAL_BATCH_SIZE:,} tokens = {DEVICE_BATCH_SIZE} seq/rank x {ddp_world_size} ranks x {grad_accum_steps} accum")
 print0(f"Training for {target_iterations} optimizer steps{'' if target_iterations == num_train_steps else f' (of {num_train_steps} in a full epoch)'}")
@@ -1050,6 +1099,147 @@ def get_lr_multiplier(it):
     else:
         progress = (target_iterations - it) / warmdown
         return progress + (1 - progress) * FINAL_LR_FRAC
+
+
+# Both selectors use the same forward-only sketch of each sequence's last-layer
+# gradient. The fixed maps have no learned parameters or proxy model.
+if selection_enabled:
+    assert args.rho_probe_stride > 0 and MAX_SEQ_LEN % args.rho_probe_stride == 0
+    rng = torch.Generator(device="cpu").manual_seed(24680)
+    feature_proj = (torch.randint(0, 2, (N_EMBD, args.rho_sketch_features),
+                                  generator=rng).float() * 2 - 1)
+    feature_proj = feature_proj.div_(math.sqrt(N_EMBD)).to(device)
+    error_proj = (torch.randint(0, 2, (vocab_size, args.rho_sketch_errors),
+                                generator=rng).float() * 2 - 1)
+    error_proj = error_proj.div_(math.sqrt(args.rho_sketch_errors)).to(device)
+
+anchor_mean = anchor_fisher = anchor_eta = None
+
+
+@torch.no_grad()
+def probe_stats(batch):
+    bx, by = batch
+    with autocast_ctx:
+        hidden, logits = model(bx, probe_stride=args.rho_probe_stride)
+    targets = by[:, ::args.rho_probe_stride]
+    nll = F.cross_entropy(logits.flatten(0, 1), targets.flatten(),
+                          reduction="none").view(targets.shape).mean(dim=1)
+    residual = logits.softmax(dim=-1) @ error_proj - error_proj[targets]
+    features = hidden.float() @ feature_proj
+    sketch = torch.einsum("btf,bte->bfe", features, residual)
+    return nll, sketch.div_(targets.size(1)).flatten(1)
+
+
+@torch.no_grad()
+def refresh_anchor(step_idx):
+    global anchor_mean, anchor_fisher, anchor_eta
+    refresh_idx = step_idx // args.selection_anchor_every
+    span = anchor_seqs - seqs_per_micro + 1
+    offset = (refresh_idx * seqs_per_micro * 17) % span
+    start = candidate_seqs + offset + ddp_rank * DEVICE_BATCH_SIZE
+    indices = torch.arange(start, start + DEVICE_BATCH_SIZE)
+    _, sketch = probe_stats(train_loader.batch_from_indices(indices))
+    count = torch.tensor(float(sketch.size(0)), device=device)
+    sketch_sum = sketch.float().sum(dim=0)
+    square_sum = sketch.float().square().sum(dim=0)
+    dist.all_reduce(count)
+    dist.all_reduce(sketch_sum)
+    dist.all_reduce(square_sum)
+    anchor_mean = sketch_sum / count
+    anchor_fisher = (square_sum / count).clamp_min(1e-8)
+    direction = anchor_fisher.rsqrt() * anchor_mean
+    linear = torch.dot(anchor_mean, direction)
+    curvature = torch.sum(anchor_fisher * direction.square()).clamp_min(1e-12)
+    anchor_eta = (linear / curvature).clamp(0, 1e6)
+
+
+@torch.no_grad()
+def influence_greedy(sketch, select_count):
+    directions = sketch.float() * anchor_fisher.rsqrt() / select_count
+    weighted = directions * anchor_fisher
+    self_curvature = (weighted * directions).sum(dim=1)
+    linear = directions @ anchor_mean
+    selected = []
+    available = torch.ones(sketch.size(0), dtype=torch.bool, device=device)
+    batch_direction = torch.zeros_like(anchor_mean)
+    for _ in range(select_count):
+        marginal = (anchor_eta * linear
+                    - anchor_eta.square() * (weighted @ batch_direction)
+                    - 0.5 * anchor_eta.square() * self_curvature)
+        marginal.masked_fill_(~available, float("-inf"))
+        winner = int(marginal.argmax())
+        selected.append(winner)
+        available[winner] = False
+        batch_direction.add_(directions[winner])
+    return torch.tensor(selected, device=device)
+
+
+@torch.no_grad()
+def rho_logdet_greedy(reducible, sketch, select_count):
+    vectors = F.normalize(sketch.float(), dim=1)
+    kernel = vectors @ vectors.T
+    rho = (reducible - reducible.mean()) / reducible.std().clamp_min(1e-6)
+    selected = []
+    available = torch.ones(reducible.numel(), dtype=torch.bool, device=device)
+    eta = args.rho_logdet_eta
+    normalizer = 0.5 * math.log1p(eta)
+    for _ in range(select_count):
+        if selected:
+            indices = torch.tensor(selected, device=device)
+            chol = torch.linalg.cholesky(
+                torch.eye(len(selected), device=device) + eta * kernel[indices][:, indices])
+            solved = torch.linalg.solve_triangular(chol, eta * kernel[indices], upper=False)
+            schur = 1 + eta * kernel.diag() - solved.square().sum(dim=0)
+        else:
+            schur = 1 + eta * kernel.diag()
+        gain = 0.5 * schur.clamp_min(1e-8).log() / normalizer
+        score = rho + args.rho_logdet_weight * gain
+        score.masked_fill_(~available, float("-inf"))
+        winner = int(score.argmax())
+        selected.append(winner)
+        available[winner] = False
+    return torch.tensor(selected, device=device)
+
+
+@torch.no_grad()
+def select_batch(first_batch, step_idx):
+    if influence_enabled and (anchor_mean is None or step_idx % args.selection_anchor_every == 0):
+        refresh_anchor(step_idx)
+    candidates = [first_batch]
+    candidates.extend(next(train_loader) for _ in range(args.selection_candidates - 1))
+    stats = [probe_stats(batch) for batch in candidates]
+    local_nll = torch.cat([item[0] for item in stats])
+    local_sketch = torch.cat([item[1] for item in stats]).float()
+    local_packed = torch.cat([torch.cat([bx[:, :1], by], dim=1)
+                              for bx, by in candidates])
+    global_count = ddp_world_size * local_nll.numel()
+    global_nll = torch.empty(global_count, device=device)
+    global_sketch = torch.empty(global_count, local_sketch.size(1), device=device)
+    global_packed = torch.empty(global_count, MAX_SEQ_LEN + 1,
+                                dtype=local_packed.dtype, device=device)
+    dist.all_gather_into_tensor(global_nll, local_nll.contiguous())
+    dist.all_gather_into_tensor(global_sketch, local_sketch.contiguous())
+    dist.all_gather_into_tensor(global_packed, local_packed.contiguous())
+    select_count = seqs_per_micro
+    if influence_enabled:
+        selected = influence_greedy(global_sketch, select_count)
+    else:
+        with autocast_ctx:
+            reference_logits = [reference_model(bx, probe_stride=args.rho_probe_stride)[1]
+                                for bx, _ in candidates]
+        targets = torch.cat([by[:, ::args.rho_probe_stride] for _, by in candidates])
+        logits = torch.cat(reference_logits)
+        local_reference_nll = F.cross_entropy(
+            logits.flatten(0, 1), targets.flatten(), reduction="none"
+        ).view(targets.shape).mean(dim=1)
+        global_reference_nll = torch.empty_like(global_nll)
+        dist.all_gather_into_tensor(global_reference_nll,
+                                    local_reference_nll.contiguous())
+        selected = rho_logdet_greedy(global_nll - global_reference_nll,
+                                     global_sketch, select_count)
+    rank_indices = selected[ddp_rank * DEVICE_BATCH_SIZE:(ddp_rank + 1) * DEVICE_BATCH_SIZE]
+    packed = global_packed[rank_indices]
+    return packed[:, :-1].contiguous(), packed[:, 1:].contiguous()
 
 def get_muon_momentum(it):
     """Ramp Muon momentum 0.85 -> 0.95 over a fraction of training.
@@ -1125,6 +1315,8 @@ while step < target_iterations:
     # Training step
     synchronize()
     t0 = time.time()
+    if selection_enabled:
+        x, y = select_batch((x, y), step)
     mtp_w = get_mtp_weights(step)  # same weights across the grad-accum micro-steps
     train_loss = None
     for micro_step in range(grad_accum_steps):
@@ -1208,7 +1400,7 @@ if master_process:
         "device_batch_size": DEVICE_BATCH_SIZE,
         "grad_accum_steps": grad_accum_steps,
         "mtp_predict_effective": max(1, min(args.mtp_predict, len(MTP_START_WEIGHTS))),
-        "seed": 42,
+        "seed": args.seed,
         "pool_tokens": train_loader.pool_tokens,
         "selected_tokens": train_loader.total_tokens,
         "effective_train_tokens": step * TOTAL_BATCH_SIZE,
@@ -1227,7 +1419,7 @@ if master_process:
     print0(f"Result saved to {result_path}")
 
 # Save final model
-if master_process:
+if master_process and not args.no_save_model:
     print0(f"Saving model to {artifact_model_path}")
     torch.save({n: p.data.float().cpu() for n, p in orig_model.named_parameters()}, artifact_model_path)
 
